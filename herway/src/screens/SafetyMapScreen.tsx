@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity,
-  ScrollView, Modal, FlatList, Alert, TextInput,
+  ScrollView, Modal, Alert, TextInput,
   KeyboardAvoidingView, Platform,
 } from 'react-native';
 import MapView, { Marker, Callout, PROVIDER_GOOGLE } from 'react-native-maps';
-import { Chip, ActivityIndicator } from 'react-native-paper';
+import { ActivityIndicator } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import safePlacesService, {
@@ -34,6 +34,16 @@ const REVIEW_TAGS = [
   'Accessible', 'Female staff', 'Quiet area', 'Security present',
 ];
 
+const PLACE_CATEGORIES: Array<{ key: SafePlace['category']; label: string; icon: string }> = [
+  { key: 'cafe', label: 'Café', icon: '☕' },
+  { key: 'hotel', label: 'Hotel', icon: '🏨' },
+  { key: 'police', label: 'Police', icon: '👮' },
+  { key: 'hospital', label: 'Hospital', icon: '🏥' },
+  { key: 'transport', label: 'Transit', icon: '🚇' },
+  { key: 'shopping', label: 'Shopping', icon: '🛍️' },
+  { key: 'other', label: 'Other', icon: '⭐' },
+];
+
 export default function SafetyMapScreen() {
   const { user, profile } = useAuth();
   const mapRef = useRef<MapView>(null);
@@ -46,10 +56,21 @@ export default function SafetyMapScreen() {
   const [loading, setLoading] = useState(true);
   const [showAddPlace, setShowAddPlace] = useState(false);
   const [showReviewModal, setShowReviewModal] = useState(false);
+
+  // Review form state
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewTags, setReviewTags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+
+  // Add Place form state
+  const [newPlaceName, setNewPlaceName] = useState('');
+  const [newPlaceAddress, setNewPlaceAddress] = useState('');
+  const [newPlaceDescription, setNewPlaceDescription] = useState('');
+  const [newPlaceCategory, setNewPlaceCategory] = useState<SafePlace['category']>('cafe');
+  const [newPlaceLat, setNewPlaceLat] = useState('');
+  const [newPlaceLng, setNewPlaceLng] = useState('');
+  const [addingPlace, setAddingPlace] = useState(false);
 
   const defaultRegion = {
     latitude: 40.7580,
@@ -67,10 +88,15 @@ export default function SafetyMapScreen() {
     const loc = await locationService.getCurrentLocation();
     setUserLocation(loc);
 
+    // Seed sample data if DB is empty, then fetch
+    if (user) {
+      await safePlacesService.seedSampleData(user.id);
+    }
+
     const data = await safePlacesService.getSafePlaces();
 
-    // Use sample data if DB is empty
     if (data.length === 0) {
+      // Fallback: show sample data locally (reviews won't work but map works)
       const sampleWithIds = SAMPLE_SAFE_PLACES.map((p, i) => ({
         ...p,
         id: `sample-${i}`,
@@ -98,14 +124,21 @@ export default function SafetyMapScreen() {
 
   const openPlaceDetails = async (place: SafePlace) => {
     setSelectedPlace(place);
-    const placeReviews = await safePlacesService.getReviews(place.id);
-    setReviews(placeReviews);
+    if (!place.id.startsWith('sample-')) {
+      const placeReviews = await safePlacesService.getReviews(place.id);
+      setReviews(placeReviews);
+    } else {
+      setReviews([]);
+    }
   };
 
   const handleSubmitReview = async () => {
-    if (!user || !selectedPlace || !reviewComment) return;
-    if (!profile?.is_female_verified) {
-      Alert.alert('Verification Required', 'Only verified female users can leave reviews.');
+    if (!user || !selectedPlace || !reviewComment.trim()) {
+      Alert.alert('Missing Info', 'Please write a comment before submitting.');
+      return;
+    }
+    if (selectedPlace.id.startsWith('sample-')) {
+      Alert.alert('Not Available', 'Reviews are not available for sample places. Please reload the app to sync with the database.');
       return;
     }
 
@@ -123,9 +156,82 @@ export default function SafetyMapScreen() {
       setShowReviewModal(false);
       setReviewComment('');
       setReviewTags([]);
+      setReviewRating(5);
       const updated = await safePlacesService.getReviews(selectedPlace.id);
       setReviews(updated);
+      // Refresh the place's updated rating
+      const updatedPlaces = await safePlacesService.getSafePlaces();
+      setPlaces(updatedPlaces);
+      filterByCategory(selectedCategory);
       Alert.alert('✅ Review Added', 'Thank you for helping the community!');
+    } else {
+      Alert.alert('Error', 'Could not submit review. Please try again.');
+    }
+  };
+
+  const handleAddPlace = async () => {
+    if (!user) return;
+    if (!newPlaceName.trim() || !newPlaceAddress.trim()) {
+      Alert.alert('Missing Info', 'Name and address are required.');
+      return;
+    }
+
+    const lat = parseFloat(newPlaceLat);
+    const lng = parseFloat(newPlaceLng);
+
+    if (newPlaceLat && newPlaceLng && (isNaN(lat) || isNaN(lng))) {
+      Alert.alert('Invalid Coordinates', 'Please enter valid latitude and longitude numbers.');
+      return;
+    }
+
+    // Use user's current location if no coords provided
+    const finalLat = newPlaceLat ? lat : (userLocation?.latitude ?? defaultRegion.latitude);
+    const finalLng = newPlaceLng ? lng : (userLocation?.longitude ?? defaultRegion.longitude);
+
+    setAddingPlace(true);
+    const result = await safePlacesService.addSafePlace(user.id, {
+      name: newPlaceName.trim(),
+      address: newPlaceAddress.trim(),
+      description: newPlaceDescription.trim(),
+      category: newPlaceCategory,
+      latitude: finalLat,
+      longitude: finalLng,
+      safety_rating: 0,
+    });
+
+    setAddingPlace(false);
+
+    if (result) {
+      setShowAddPlace(false);
+      resetAddPlaceForm();
+      const updatedPlaces = await safePlacesService.getSafePlaces();
+      setPlaces(updatedPlaces);
+      setFilteredPlaces(
+        selectedCategory === 'all'
+          ? updatedPlaces
+          : updatedPlaces.filter((p) => p.category === selectedCategory)
+      );
+      Alert.alert('✅ Place Added!', 'Thank you for contributing to the community! It will be reviewed and verified soon.');
+    } else {
+      Alert.alert('Error', 'Could not add place. Please try again.');
+    }
+  };
+
+  const resetAddPlaceForm = () => {
+    setNewPlaceName('');
+    setNewPlaceAddress('');
+    setNewPlaceDescription('');
+    setNewPlaceCategory('cafe');
+    setNewPlaceLat('');
+    setNewPlaceLng('');
+  };
+
+  const useMyLocation = () => {
+    if (userLocation) {
+      setNewPlaceLat(userLocation.latitude.toFixed(6));
+      setNewPlaceLng(userLocation.longitude.toFixed(6));
+    } else {
+      Alert.alert('Location Unavailable', 'Could not get your current location.');
     }
   };
 
@@ -225,10 +331,10 @@ export default function SafetyMapScreen() {
         </Text>
       </View>
 
-      {/* Add Place FAB */}
+      {/* Add Place FAB — now actually opens the modal */}
       <TouchableOpacity
         style={styles.fab}
-        onPress={() => Alert.alert('Add Place', 'Feature coming soon! For now, browse existing verified locations.')}
+        onPress={() => setShowAddPlace(true)}
       >
         <LinearGradient
           colors={[Colors.primary, Colors.secondary]}
@@ -238,7 +344,7 @@ export default function SafetyMapScreen() {
         </LinearGradient>
       </TouchableOpacity>
 
-      {/* Place Details Modal */}
+      {/* ── Place Details Modal ── */}
       <Modal
         visible={!!selectedPlace}
         animationType="slide"
@@ -249,7 +355,6 @@ export default function SafetyMapScreen() {
           <View style={styles.modal}>
             <View style={styles.modalDrag} />
 
-            {/* Place Header */}
             <LinearGradient
               colors={[getCategoryColor(selectedPlace.category), Colors.primary]}
               start={{ x: 0, y: 0 }}
@@ -285,20 +390,25 @@ export default function SafetyMapScreen() {
                 </View>
               )}
 
-              {/* Reviews section */}
               <View style={styles.reviewsHeader}>
                 <Text style={styles.reviewsTitle}>Reviews</Text>
-                <TouchableOpacity
-                  style={styles.addReviewBtn}
-                  onPress={() => setShowReviewModal(true)}
-                >
-                  <Text style={styles.addReviewText}>+ Write Review</Text>
-                </TouchableOpacity>
+                {!selectedPlace.id.startsWith('sample-') && (
+                  <TouchableOpacity
+                    style={styles.addReviewBtn}
+                    onPress={() => setShowReviewModal(true)}
+                  >
+                    <Text style={styles.addReviewText}>+ Write Review</Text>
+                  </TouchableOpacity>
+                )}
               </View>
 
               {reviews.length === 0 ? (
                 <View style={styles.noReviews}>
-                  <Text style={styles.noReviewsText}>No reviews yet. Be the first!</Text>
+                  <Text style={styles.noReviewsText}>
+                    {selectedPlace.id.startsWith('sample-')
+                      ? 'Reload the app to sync reviews from the database.'
+                      : 'No reviews yet. Be the first!'}
+                  </Text>
                 </View>
               ) : (
                 reviews.map((review) => (
@@ -334,7 +444,7 @@ export default function SafetyMapScreen() {
         )}
       </Modal>
 
-      {/* Add Review Modal */}
+      {/* ── Add Review Modal ── */}
       <Modal visible={showReviewModal} animationType="slide" presentationStyle="pageSheet">
         <KeyboardAvoidingView
           style={{ flex: 1 }}
@@ -415,6 +525,125 @@ export default function SafetyMapScreen() {
                     <ActivityIndicator color={Colors.white} />
                   ) : (
                     <Text style={styles.submitText}>Submit Review</Text>
+                  )}
+                </LinearGradient>
+              </TouchableOpacity>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ── Add Place Modal ── */}
+      <Modal visible={showAddPlace} animationType="slide" presentationStyle="pageSheet">
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        >
+          <View style={styles.modal}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Add Safe Place</Text>
+              <TouchableOpacity onPress={() => { setShowAddPlace(false); resetAddPlaceForm(); }}>
+                <MaterialCommunityIcons name="close" size={24} color={Colors.text} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView style={styles.reviewForm} keyboardShouldPersistTaps="handled">
+              {/* Category picker */}
+              <Text style={styles.ratingLabel}>Category</Text>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: Spacing.md }}>
+                {PLACE_CATEGORIES.map((cat) => (
+                  <TouchableOpacity
+                    key={cat.key}
+                    style={[
+                      styles.categoryOption,
+                      newPlaceCategory === cat.key && styles.categoryOptionSelected,
+                    ]}
+                    onPress={() => setNewPlaceCategory(cat.key)}
+                  >
+                    <Text style={styles.categoryOptionIcon}>{cat.icon}</Text>
+                    <Text
+                      style={[
+                        styles.categoryOptionText,
+                        newPlaceCategory === cat.key && styles.categoryOptionTextSelected,
+                      ]}
+                    >
+                      {cat.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+
+              <Text style={styles.ratingLabel}>Place Name *</Text>
+              <TextInput
+                value={newPlaceName}
+                onChangeText={setNewPlaceName}
+                placeholder="e.g. Luna Café, City Hospital..."
+                style={styles.textInput}
+                placeholderTextColor={Colors.textLight}
+              />
+
+              <Text style={styles.ratingLabel}>Address *</Text>
+              <TextInput
+                value={newPlaceAddress}
+                onChangeText={setNewPlaceAddress}
+                placeholder="e.g. 123 Main St, New York, NY"
+                style={styles.textInput}
+                placeholderTextColor={Colors.textLight}
+              />
+
+              <Text style={styles.ratingLabel}>Why is it safe? (optional)</Text>
+              <TextInput
+                value={newPlaceDescription}
+                onChangeText={setNewPlaceDescription}
+                placeholder="Describe why this place is safe for women..."
+                multiline
+                numberOfLines={3}
+                style={[styles.reviewInput, { height: 80 }]}
+                placeholderTextColor={Colors.textLight}
+              />
+
+              <Text style={styles.ratingLabel}>Location Coordinates (optional)</Text>
+              <TouchableOpacity style={styles.myLocationBtn} onPress={useMyLocation}>
+                <MaterialCommunityIcons name="crosshairs-gps" size={16} color={Colors.primary} />
+                <Text style={styles.myLocationText}>Use My Current Location</Text>
+              </TouchableOpacity>
+              <View style={styles.coordRow}>
+                <TextInput
+                  value={newPlaceLat}
+                  onChangeText={setNewPlaceLat}
+                  placeholder="Latitude"
+                  keyboardType="decimal-pad"
+                  style={[styles.textInput, { flex: 1, marginRight: 8 }]}
+                  placeholderTextColor={Colors.textLight}
+                />
+                <TextInput
+                  value={newPlaceLng}
+                  onChangeText={setNewPlaceLng}
+                  placeholder="Longitude"
+                  keyboardType="decimal-pad"
+                  style={[styles.textInput, { flex: 1 }]}
+                  placeholderTextColor={Colors.textLight}
+                />
+              </View>
+              <Text style={styles.coordHint}>
+                Leave blank to use your current location automatically.
+              </Text>
+
+              <TouchableOpacity
+                style={[styles.submitReviewBtn, { marginTop: Spacing.lg }]}
+                onPress={handleAddPlace}
+                disabled={addingPlace}
+              >
+                <LinearGradient
+                  colors={[Colors.primary, Colors.secondary]}
+                  start={{ x: 0, y: 0 }}
+                  end={{ x: 1, y: 0 }}
+                  style={styles.submitGradient}
+                >
+                  {addingPlace ? (
+                    <ActivityIndicator color={Colors.white} />
+                  ) : (
+                    <Text style={styles.submitText}>Add Safe Place</Text>
                   )}
                 </LinearGradient>
               </TouchableOpacity>
@@ -585,7 +814,7 @@ const styles = StyleSheet.create({
     borderWidth: 2,
     borderColor: Colors.border,
   },
-  noReviewsText: { ...Typography.body, color: Colors.textSecondary },
+  noReviewsText: { ...Typography.body, color: Colors.textSecondary, textAlign: 'center' },
   reviewCard: {
     backgroundColor: Colors.surface,
     borderRadius: BorderRadius.lg,
@@ -629,6 +858,16 @@ const styles = StyleSheet.create({
     color: Colors.text,
     backgroundColor: Colors.surface,
   },
+  textInput: {
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: BorderRadius.md,
+    padding: Spacing.md,
+    fontSize: 16,
+    color: Colors.text,
+    backgroundColor: Colors.surface,
+    marginBottom: Spacing.sm,
+  },
   tagsGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: Spacing.lg },
   tagOption: {
     borderWidth: 1.5,
@@ -643,4 +882,34 @@ const styles = StyleSheet.create({
   submitReviewBtn: { borderRadius: BorderRadius.full, overflow: 'hidden', marginBottom: 40 },
   submitGradient: { paddingVertical: 16, alignItems: 'center' },
   submitText: { ...Typography.button, color: Colors.white },
+  // Add Place styles
+  categoryOption: {
+    alignItems: 'center',
+    backgroundColor: Colors.surface,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginRight: 8,
+    borderWidth: 1.5,
+    borderColor: Colors.border,
+    minWidth: 70,
+  },
+  categoryOptionSelected: { borderColor: Colors.primary, backgroundColor: Colors.surfaceVariant },
+  categoryOptionIcon: { fontSize: 20, marginBottom: 4 },
+  categoryOptionText: { ...Typography.caption, color: Colors.textSecondary, fontWeight: '500' },
+  categoryOptionTextSelected: { color: Colors.primary, fontWeight: '700' },
+  myLocationBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: Colors.surfaceVariant,
+    borderRadius: BorderRadius.full,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    alignSelf: 'flex-start',
+    marginBottom: Spacing.sm,
+  },
+  myLocationText: { ...Typography.bodySmall, color: Colors.primary, fontWeight: '600' },
+  coordRow: { flexDirection: 'row', marginBottom: 4 },
+  coordHint: { ...Typography.caption, color: Colors.textLight, marginBottom: Spacing.md },
 });
